@@ -1,7 +1,7 @@
 # Khazad-dum (Arrow Lake-P): cuelgues duros por C-states y reinicios silenciosos por el bug de xe/RC6 — diagnóstico completo
 
 Dos clases de fallo distintas en la misma máquina, ambas en la pila de
-energía/GPU Intel. Una es de platforma (C-states → cuelgues duros sin
+energía/GPU Intel. Una es de plataforma (C-states → cuelgues duros sin
 traza), la otra es un bug de `drm/xe` (escrituras GGTT sin force-wake con
 la GPU en RC6 → power-cycle del firmware sin traza). Esta repo documenta
 el diagnóstico de ambas, la evidencia del registro BERT del crash del
@@ -12,7 +12,7 @@ el diagnóstico de ambas, la evidencia del registro BERT del crash del
 | Problema | Síntoma | Causa | Solución | Estado |
 |---|---|---|---|---|
 | Cuelgues duros | Freeze total, journal cortado a media frase, sin oops/panic/MCE, TCO no dispara | C-states profundos / ASPM PCIe en Arrow Lake-P | `intel_idle.max_cstate=1 pcie_aspm=off pcie_port_pm=off` | Mitigado desde 18-dic-2026 11:19, verificación 96 h en curso |
-| Reinicios silenciosos | Reboot sin traza: journal cortado, kdump vacío, `BERT: Skipped 1 error records` en el boot siguiente | Bug `drm/xe`: escrituras GGTT PTE sin force-wake con GPU en RC6 → reset del PMC por firmware | Parche force-wake GGTT (`xe_ggtt.c`); la parte DPT ya viene resuelta upstream en ≥ 7.3 | **Aplicado 19-dic-2026 como DKMS `xe-lnlfix`** (ver "Aplicación en Ubuntu"); activo tras reinicio |
+| Reinicios silenciosos | Reboot sin traza: journal cortado, kdump vacío, `BERT: Skipped 1 error records` en el boot siguiente | Bug `drm/xe`: escrituras GGTT PTE sin force-wake con GPU en RC6 → reset del PMC por firmware | Parche force-wake GGTT (`xe_ggtt.c`); la parte DPT ya viene resuelta upstream en ≥ 7.3 | **Aplicado y activo desde el boot del 19-dic-2026 12:34** (DKMS `xe-lnlfix`, ver "Aplicación en Ubuntu") |
 
 **kdump no captura nada del segundo problema** porque no es un crash del
 kernel: el firmware detecta un error fatal y reinicia la plataforma antes
@@ -163,19 +163,52 @@ Decisiones de adaptación:
   embebe la copia parcheada (`xe` figura en
   `/etc/initramfs-tools/modules`).
 
-Estado de la instalación (19-dic-2026): DKMS `installed` para
-7.3.0-15-generic, módulo en
-`/lib/modules/7.3.0-15-generic/updates/dkms/xe.ko.zst` con marker
-correcto, firmado con MOK; pendiente `update-initramfs` + reinicio.
+Estado **verificado tras el reinicio del 19-dic-2026 12:34**: DKMS
+`installed`; `modinfo -n xe` resuelve a
+`/lib/modules/7.3.0-15-generic/updates/dkms/xe.ko.zst`; el initramfs
+embebe la copia parcheada (`lsinitramfs` → `updates/dkms/xe.ko.zst`);
+`/sys/module/xe/version` → `lnlfix-1.0-forcewake-dpt` (módulo en
+ejecución = parcheado); kdump armado (`kexec_crash_loaded=1`).
 
 Para deshacer: `sudo dkms remove -m xe-lnlfix -v 1.0 --all && sudo
 update-initramfs -u` (dkms archiva el módulo stock y lo restaura).
 
+## Watchdog anti-cuelgues (Khazad-dum, Ubuntu)
+
+`hang-watchdog/` es un timer systemd de vigilancia de la máquina:
+
+- **Heartbeat cada 5 min** (`/var/log/hang-watchdog/heartbeats.log`):
+  epoch + fecha ISO + boot_id + uptime. Tras un cuelgue + power-cycle
+  manual, el hueco del log marca la ventana exacta del freeze.
+- **Forense en el primer execution de cada boot** (una vez por boot_id):
+  - **BERT**: si la tabla de errores de firmware está activa, la copia y
+    la decodifica (`tools/decode_bert.py`), con dedup por sha256 — una
+    copia distinta a la anterior = reinicio silencioso nuevo (WARNING en
+    el log).
+  - **Boot anterior**: fin limpio (marcadores de shutdown en el journal)
+    o abrupto (posible cuelgue/reinicio silencioso; vuelca las últimas
+    líneas al log).
+  - **kdump**: avisa si el crash kernel deja de estar armado.
+
+Instalación (idempotente):
+
+```bash
+sudo bash hang-watchdog/install.sh
+```
+
+Logs: `/var/log/hang-watchdog/` (`watchdog.log`, `heartbeats.log`, copias
+BERT crudas + decodificadas) y journal del sistema
+(`journalctl -t hang-watchdog`).
+
 ## Pendiente
 
-1. Reiniciar y verificar el marker en `/sys/module/xe/version`.
-2. Comprobar que desaparecen los reinicios silenciosos (si apareciera
-   otro, el BERT del boot siguiente dirá si es la misma firma).
+1. ~~Reiniciar y verificar el marker en `/sys/module/xe/version`~~ —
+   hecho el 19-dic-2026 12:34: el marker es
+   `lnlfix-1.0-forcewake-dpt`.
+2. Comprobar que desaparecen los reinicios silenciosos: el watchdog
+   `hang-watchdog/` captura y decodifica el BERT de cada boot; un
+   registro distinto al anterior indicaría un crash nuevo (misma firma =
+   el evento del 19-dic 05:41 re-serializado por el firmware).
 3. Con la ventana de 96 h completada sin cuelgues (cierre
    22-dic-2026 11:19), decidir si relajar la mitigación de C-states
    (re-habilitar C-states de uno en uno midiendo temperatura/consumo) —

@@ -1,0 +1,7 @@
+[Unit]
+Description=Hang watchdog: heartbeat + forense de arranque (detección de cuelgues/reinicios silenciosos)
+Documentation=file:/var/log/hang-watchdog/watchdog.log
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/hang-watchdog.sh

@@ -12,7 +12,7 @@ el diagnóstico de ambas, la evidencia del registro BERT del crash del
 | Problema | Síntoma | Causa | Solución | Estado |
 |---|---|---|---|---|
 | Cuelgues duros | Freeze total, journal cortado a media frase, sin oops/panic/MCE, TCO no dispara | C-states profundos / ASPM PCIe en Arrow Lake-P | `intel_idle.max_cstate=1 pcie_aspm=off pcie_port_pm=off` | Mitigado desde 18-dic-2026 11:19, verificación 96 h en curso |
-| Reinicios silenciosos | Reboot sin traza: journal cortado, kdump vacío, `BERT: Skipped 1 error records` en el boot siguiente | Bug `drm/xe`: escrituras GGTT PTE sin force-wake con GPU en RC6 → reset del PMC por firmware | 2 parches (force-wake GGTT + DPT fuera de stolen memory), no mergeados en 7.3 | Solución identificada; parches pendientes de compilar/aplicar |
+| Reinicios silenciosos | Reboot sin traza: journal cortado, kdump vacío, `BERT: Skipped 1 error records` en el boot siguiente | Bug `drm/xe`: escrituras GGTT PTE sin force-wake con GPU en RC6 → reset del PMC por firmware | Parche force-wake GGTT (`xe_ggtt.c`); la parte DPT ya viene resuelta upstream en ≥ 7.3 | **Aplicado 19-dic-2026 como DKMS `xe-lnlfix`** (ver "Aplicación en Ubuntu"); activo tras reinicio |
 
 **kdump no captura nada del segundo problema** porque no es un crash del
 kernel: el firmware detecta un error fatal y reinicia la plataforma antes
@@ -103,10 +103,9 @@ registro BERT, FATAL, todas las secciones del mismo GUID.
 En Xe2 iGPU el driver escribe PTEs de GGTT sin retener el force-wake del
 GT; con la GPU en RC6 (estado de Repositorio de Contacto 6) las
 escrituras se pierden → reset global del PMC → power-cycle de la
-plataforma. Se
-agrava con la DPT (page table de display) en stolen memory. Arreglo
-upstream **no mergeado** a 7.3 (verificado en el árbol: 0 referencias a
-`force_wake` en `xe_ggtt.c`, sin WA `22019338487` en `xe_fb_pin.c`):
+plataforma. Se agrava con la DPT (page table de display) en stolen
+memory. Arreglo upstream **no mergeado** a 7.3 (verificado en el árbol:
+0 referencias a `force_wake` en `xe_ggtt.c`):
 
 - Serie: <https://patchwork.freedesktop.org/series/169514/>
 - Issue: <https://gitlab.freedesktop.org/drm/xe/kernel/-/issues/7513>
@@ -130,19 +129,58 @@ Los duplicados de `intel_iommu`/`crashkernel` vienen de append sucesivos
 a `GRUB_CMDLINE_LINUX_DEFAULT`; son inocuos. `xe.force_probe=7d51` +
 `i915.force_probe=!7d51` fuerzan el driver `xe` para esta iGPU.
 
-## Solución pendiente
+## Aplicación en Ubuntu (19-dic-2026)
 
-1. Compilar y aplicar los 2 parches del repo upstream contra
-   `linux-headers-7.3.0-15-generic` (el `install-arch.sh` de allí es para
-   Arch; en Ubuntu basta `dkms`/build directo contra los headers).
-2. Verificar que desaparecen los reinicios silenciosos (siguiente crash
-   "fantasma" no debería aparecer; si apareciera, el BERT del boot
-   siguiente dirá si es la misma firma).
-3. Con la ventana de 96 h completada sin cuelgues (cierre 22-dic-2026
-   11:19), decidir si relajar la mitigación de C-states (re-habilitar
-   C-states de uno en uno midiendo temperatura/consumo) — el parche de xe
-   ataca los reinicios, la mitigación de C-states ataca los cuelgues; son
-   independientes.
+El parche se ha aplicado como **módulo DKMS `xe-lnlfix/1.0`** sobre los
+headers `7.3.0-15-generic`, sin recompilar el kernel. Contenido:
+
+- `install-ubuntu.sh` — instalador (idempotente; requiere el paquete al
+  lado). `sudo bash install-ubuntu.sh`.
+- `xe-lnlfix-1.0/` — paquete DKMS: fuente `drm/xe` de `gregkh/linux`
+  v7.3.1 con los hunks de force-wake aplicados + `build.sh` + `dkms.conf`
+  (`AUTOINSTALL=yes`, sobrevive a updates de kernel).
+- `patches/lnl-reboot-fix-v7.3.1-ggtt-only.patch` — los hunks aplicados
+  (solo `xe_ggtt.c`), tal cual se aplicaron contra v7.3.1.
+
+Decisiones de adaptación:
+
+- **Solo el parche 1 (force-wake GGTT)**. El parche 2 (DPT fuera de
+  stolen memory) **ya está resuelto upstream en ≥ 7.3**:
+  `XE_BO_FLAG_STOLEN` fue eliminado y la DPT se asigna con
+  `XE_BO_FLAG_FORCE_WC` por defecto (verificado en v7.3.1). Aplicar el
+  parche 2 tal cual corrompe `xe_fb_pin.c` (la firma de
+  `__xe_pin_fb_vma_dpt` cambió: 8 argumentos). El WA `22019338487`
+  tampoco hace falta en esta plataforma.
+- Un hunk del parche aplica con fuzz 1 en v7.3.1 (línea desplazada);
+  el resto limpio (`patch -p1 --fuzz=3`).
+- El paquete arrastra los headers de `i915/display` que `drm/xe`
+  consume vía `compat-i915-headers`; `build.sh` resuelve los
+  placeholders `@XEDIR@`/`@I915DISPLAY@` en tiempo de build DKMS.
+- Marker de verificación: `modinfo -F version xe` →
+  `lnlfix-1.0-forcewake-dpt`; tras el reinicio,
+  `cat /sys/module/xe/version` debe imprimir lo mismo.
+- `depmod` resuelve `updates` antes que `kernel` y `update-initramfs`
+  embebe la copia parcheada (`xe` figura en
+  `/etc/initramfs-tools/modules`).
+
+Estado de la instalación (19-dic-2026): DKMS `installed` para
+7.3.0-15-generic, módulo en
+`/lib/modules/7.3.0-15-generic/updates/dkms/xe.ko.zst` con marker
+correcto, firmado con MOK; pendiente `update-initramfs` + reinicio.
+
+Para deshacer: `sudo dkms remove -m xe-lnlfix -v 1.0 --all && sudo
+update-initramfs -u` (dkms archiva el módulo stock y lo restaura).
+
+## Pendiente
+
+1. Reiniciar y verificar el marker en `/sys/module/xe/version`.
+2. Comprobar que desaparecen los reinicios silenciosos (si apareciera
+   otro, el BERT del boot siguiente dirá si es la misma firma).
+3. Con la ventana de 96 h completada sin cuelgues (cierre
+   22-dic-2026 11:19), decidir si relajar la mitigación de C-states
+   (re-habilitar C-states de uno en uno midiendo temperatura/consumo) —
+   el parche de xe ataca los reinicios, la mitigación de C-states
+   ataca los cuelgues; son independientes.
 
 ## Referencias
 

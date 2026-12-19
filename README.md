@@ -1,11 +1,14 @@
-# Khazad-dum (Arrow Lake-P): cuelgues duros por C-states y reinicios silenciosos por el bug de xe/RC6 — diagnóstico completo
+# Khazad-dum (Arrow Lake-P): cuelgues duros por C-states y bugs de la iGPU xe (GGTT/RC6 + TLB invalidation) — diagnóstico y solución
 
-Dos clases de fallo distintas en la misma máquina, ambas en la pila de
-energía/GPU Intel. Una es de plataforma (C-states → cuelgues duros sin
-traza), la otra es un bug de `drm/xe` (escrituras GGTT sin force-wake con
-la GPU en RC6 → power-cycle del firmware sin traza). Esta repo documenta
-el diagnóstico de ambas, la evidencia del registro BERT del crash del
-19-dic-2026 y la solución.
+Tres clases de fallo distintas en la misma máquina, todas en la pila de
+energía/GPU Intel: (1) **plataforma** — C-states profundos → cuelgues duros
+sin traza; (2) **bug `drm/xe`** — escrituras GGTT sin force-wake con la GPU
+en RC6 → power-cycle del firmware sin traza (huella BERT); (3) **bug
+`drm/xe`** — la invalidación de TLB se estanca (`Wa_22016122933`) →
+`TLB invalidation fence timeout` y cuelgue duro. Esta repo documenta el
+diagnóstico de los tres, la evidencia (registro BERT del 19-dic y journal
+del freeze TLB) y la solución: paquete DKMS `xe-lnlfix` con los dos parches
+de xe + mitigación de C-states + watchdog anti-cuelgues.
 
 ## TL;DR
 
@@ -13,10 +16,13 @@ el diagnóstico de ambas, la evidencia del registro BERT del crash del
 |---|---|---|---|---|
 | Cuelgues duros | Freeze total, journal cortado a media frase, sin oops/panic/MCE, TCO no dispara | C-states profundos / ASPM PCIe en Arrow Lake-P | `intel_idle.max_cstate=1 pcie_aspm=off pcie_port_pm=off` | Mitigado desde 18-dic-2026 11:19, verificación 96 h en curso |
 | Reinicios silenciosos | Reboot sin traza: journal cortado, kdump vacío, `BERT: Skipped 1 error records` en el boot siguiente | Bug `drm/xe`: escrituras GGTT PTE sin force-wake con GPU en RC6 → reset del PMC por firmware | Parche force-wake GGTT (`xe_ggtt.c`); la parte DPT ya viene resuelta upstream en ≥ 7.3 | **Aplicado y activo desde el boot del 19-dic-2026 12:34** (DKMS `xe-lnlfix`, ver "Aplicación en Ubuntu") |
+| Cuelgue por TLB | Freeze duro; en el journal `*ERROR* TLB invalidation fence timeout` y corte abrupto; **sin** registro BERT | Bug `drm/xe` `Wa_22016122933`: memoria compartida CPU↔GuC del media GT mapeada cacheada en el CPU → lee vista rancia del CTB G2H y el fence de 2.25 s expira | Parche `Wa_22016122933` (mapeo coherente) integrado en el DKMS `xe-lnlfix` | **Aplicado y activo desde el boot del 19-dic-2026 17:17** |
 
-**kdump no captura nada del segundo problema** porque no es un crash del
-kernel: el firmware detecta un error fatal y reinicia la plataforma antes
-de que el kernel pueda registrar nada. La única huella es el registro BERT.
+**kdump no captura nada del reinicio silencioso (problema 2)** porque no es
+un crash del kernel: el firmware detecta un error fatal y reinicia la
+plataforma antes de que el kernel pueda registrar nada. La única huella es
+el registro BERT. (El cuelgue por TLB —problema 3— sí deja traza en el
+journal: el `*ERROR* TLB invalidation fence timeout`.)
 
 ## La máquina
 
@@ -33,11 +39,14 @@ vacío. El watchdog TCO (armado por PID 1, 113 s) no llega a disparar: la
 CPU se detiene por debajo del sistema operativo → capa de plataforma
 (firmware/gestión de energía), no del kernel.
 
-**Contexto previo (oct-nov 2026)**: cuelgues por `TLB invalidation fence
-timeout` del `xe` (bug `Wa_22016122933`, sin merge), parcheados en kernel
-propio. El parche quitó los stalls de TLB pero los cuelgues en reposo
-continuaron → la capa de debajo del kernel (ver sección "ARL + xe" de la
-skill `homelab-system-troubleshooting` de Hermes).
+**Contexto previo (oct-nov 2026)**: los cuelgues por `TLB invalidation
+fence timeout` del `xe` (`Wa_22016122933`, sin merge) ya se habían visto y
+parchado en kernel propio; ese parche eliminó los stalls de TLB, pero los
+cuelgues *en reposo* siguieron, lo que apuntó a la capa de debajo del
+kernel (C-states / firmware) — este Problema 1. El bug de TLB en sí es el
+Problema 3; al ejecutar el kernel stock `7.3.0-15-generic` (sin ese
+parche) reapareció el 19-dic-2026 y ahora se re-aplica vía DKMS (ver sección
+"ARL + xe" de la skill `homelab-system-troubleshooting` de Hermes).
 
 **Mitigación** (GRUB `GRUB_CMDLINE_LINUX_DEFAULT`, activa desde el boot
 del 18-dic-2026 11:19):
@@ -116,6 +125,61 @@ parches): <https://github.com/jcartu/x1-carbon-gen13-lunar-lake-reboot-fix>
 PTE; (2) no usar stolen memory para la DPT. **No es fallo de hardware**:
 allí se reprodujeron 20 crashes y 0 tras el parche; RMA inútil.
 
+## Problema 3 — Cuelgues duros por `TLB invalidation fence timeout` (xe, `Wa_22016122933`)
+
+**Evento 19-dic-2026 (el segundo freeze del día, con el force-wake GGTT ya
+activo)**: la máquina volvió a congelarse (hard hang). El journal del boot
+afectado (`daa891fe…`, 12:34:15 → 13:46:46) registra un único error de
+kernel antes del corte abrupto:
+
+```
+xe 0000:00:02.0: [drm] *ERROR* TLB invalidation fence timeout, seqno=14068 recv=14067
+```
+
+(12:45:51; el journal termina a las 13:46:46 sin marcadores de shutdown,
+sin oops y sin panic). Ver `evidence/tlb-freeze-20261219.log`.
+
+**Cómo se distingue del Problema 2**: aquí el boot siguiente **no** deja
+registro BERT (la tabla no está activa) — no es el power-cycle silencioso
+del firmware por GGTT/RC6, que sí deja huella BERT. Es un cuelgue duro de
+la GPU/driver, con traza en el journal.
+
+**Causa raíz (`drm/xe`, `Wa_22016122933`)**: en plataformas con GT de
+media autónomo y media version 13.00 (MTL/ARL), la memoria compartida
+entre la CPU y el GuC del media GT **no** debe mapearse cacheada en el lado
+CPU: si no, la CPU puede leer líneas de caché rancias de datos que el GuC
+ya escribió. `i915` lo implementa como `Wa_22016122933`
+(`intel_gt_needs_wa_22016122933()`, usado por `intel_guc_allocate_vma()` e
+`intel_gt_coherent_map_type()`); `xe` nunca lo heredó. El síntoma visible
+en ARL son acks de invalidación de TLB estancados ~2.3 s: el GuC escribe el
+ack G2H a tiempo, pero la CPU sigue leyendo una vista (vacía) rancia del CTB
+G2H hasta que la línea se expulsa sola de la caché, y el fence de 2.25 s
+expira primero. El decode del log del GuC confirmó que el firmware
+procesaba todas las invalidaciones puntualmente; sólo el media GT se veía
+afectado. Tres máquinas afectadas: `7d51`, `7dd1` y Arc Pro 130T. Mapearlo
+de forma coherente (en vez de uncached) es lo que arregla el bug.
+
+**Solución**: parche `Wa_22016122933` (v6) — hace coherente el mapeo
+CPU↔GuC mediante el flag `XE_BO_FLAG_NEEDS_UC` y la espera de coherencia de
+TLB. Se integró en el paquete DKMS `xe-lnlfix` (junto al force-wake GGTT).
+Ficheros tocados: `xe_guc.{c,h}`, `xe_guc_ads.c`, `xe_guc_ct.c`,
+`xe_guc_engine_activity.c`, `xe_guc_log.c`, `xe_guc_pc.c` y
+`xe_wa_oob.rules` (regla `22016122933 MEDIA_VERSION(1300)`). Parche en
+`patches/lnl-tlb-fix-Wa_22016122933-v6.patch`.
+
+**Adaptación al paquete DKMS**: el parche original usa rutas
+`drivers/gpu/drm/xe/…` (árbol del kernel), pero la fuente del paquete es
+plana; se remapearon las rutas con `sed 's|a/drivers/gpu/drm/xe/|a/|g'` y
+se aplicó con `patch -p1 --fuzz=3`. Aplicó limpio sobre los 8 ficheros, sin
+conflicto con el parche GGTT (que sólo toca `xe_ggtt.c`). Build de prueba
+contra los headers `7.3.0-15`: exit 0. (Ojo: la versión inicial del
+parche traía wrapping de correo que corrompía los hunks; se usó la v6, sin
+wrapping.)
+
+**Estado**: **activo desde el boot del 19-dic-2026 17:17** —
+`/sys/module/xe/version` → `lnlfix-1.0-forcewake-tlb` (módulo en ejecución
+con los dos parches). Boot posterior limpio, sin errores de TLB.
+
 ## Cmdline de mitigación actual (verificado en `/proc/cmdline`)
 
 ```
@@ -131,44 +195,46 @@ a `GRUB_CMDLINE_LINUX_DEFAULT`; son inocuos. `xe.force_probe=7d51` +
 
 ## Aplicación en Ubuntu (19-dic-2026)
 
-El parche se ha aplicado como **módulo DKMS `xe-lnlfix/1.0`** sobre los
+Los parches de xe se aplican como **módulo DKMS `xe-lnlfix/1.0`** sobre los
 headers `7.3.0-15-generic`, sin recompilar el kernel. Contenido:
 
 - `install-ubuntu.sh` — instalador (idempotente; requiere el paquete al
   lado). `sudo bash install-ubuntu.sh`.
 - `xe-lnlfix-1.0/` — paquete DKMS: fuente `drm/xe` de `gregkh/linux`
-  v7.3.1 con los hunks de force-wake aplicados + `build.sh` + `dkms.conf`
-  (`AUTOINSTALL=yes`, sobrevive a updates de kernel).
-- `patches/lnl-reboot-fix-v7.3.1-ggtt-only.patch` — los hunks aplicados
-  (solo `xe_ggtt.c`), tal cual se aplicaron contra v7.3.1.
+  v7.3.1 con los **dos** parches aplicados — force-wake GGTT (`xe_ggtt.c`)
+  y coherencia TLB `Wa_22016122933` (`xe_guc*`) — más `build.sh` +
+  `dkms.conf` (`AUTOINSTALL=yes`, sobrevive a updates de kernel).
+- `patches/lnl-reboot-fix-v7.3.1-ggtt-only.patch` — hunks de force-wake GGTT.
+- `patches/lnl-tlb-fix-Wa_22016122933-v6.patch` — parche TLB `Wa_22016122933`
+  (v6, la versión sin el wrapping de correo que corrompía la inicial).
 
 Decisiones de adaptación:
 
-- **Solo el parche 1 (force-wake GGTT)**. El parche 2 (DPT fuera de
-  stolen memory) **ya está resuelto upstream en ≥ 7.3**:
-  `XE_BO_FLAG_STOLEN` fue eliminado y la DPT se asigna con
-  `XE_BO_FLAG_FORCE_WC` por defecto (verificado en v7.3.1). Aplicar el
-  parche 2 tal cual corrompe `xe_fb_pin.c` (la firma de
-  `__xe_pin_fb_vma_dpt` cambió: 8 argumentos). El WA `22019338487`
-  tampoco hace falta en esta plataforma.
-- Un hunk del parche aplica con fuzz 1 en v7.3.1 (línea desplazada);
-  el resto limpio (`patch -p1 --fuzz=3`).
-- El paquete arrastra los headers de `i915/display` que `drm/xe`
-  consume vía `compat-i915-headers`; `build.sh` resuelve los
-  placeholders `@XEDIR@`/`@I915DISPLAY@` en tiempo de build DKMS.
+- **GGTT**: sólo el parche 1 (force-wake). El parche 2 (DPT fuera de stolen
+  memory) **ya está resuelto upstream en ≥ 7.3** (`XE_BO_FLAG_STOLEN`
+  eliminado, DPT con `XE_BO_FLAG_FORCE_WC` por defecto). Aplicar el parche 2
+  tal cual corrompe `xe_fb_pin.c` (la firma de `__xe_pin_fb_vma_dpt` cambió).
+  El WA `22019338487` tampoco hace falta en esta plataforma.
+- **TLB**: el parche `Wa_22016122933` no toca `xe_ggtt.c`, así que no solapa
+  con el force-wake; ambos conviven en el mismo módulo. Sus rutas
+  (`drivers/gpu/drm/xe/`) se remapearon a la fuente plana con sed.
+- Un hunk del parche GGTT aplica con fuzz 1 en v7.3.1 (línea desplazada); el
+  resto limpio (`patch -p1 --fuzz=3`).
+- El paquete arrastra los headers de `i915/display` que `drm/xe` consume vía
+  `compat-i915-headers`; `build.sh` resuelve los placeholders
+  `@XEDIR@`/`@I915DISPLAY@` en tiempo de build DKMS.
 - Marker de verificación: `modinfo -F version xe` →
-  `lnlfix-1.0-forcewake-dpt`; tras el reinicio,
-  `cat /sys/module/xe/version` debe imprimir lo mismo.
+  `lnlfix-1.0-forcewake-tlb`; tras el reinicio, `cat /sys/module/xe/version`
+  debe imprimir lo mismo.
 - `depmod` resuelve `updates` antes que `kernel` y `update-initramfs`
-  embebe la copia parcheada (`xe` figura en
-  `/etc/initramfs-tools/modules`).
+  embebe la copia parcheada (`xe` figura en `/etc/initramfs-tools/modules`).
 
-Estado **verificado tras el reinicio del 19-dic-2026 12:34**: DKMS
-`installed`; `modinfo -n xe` resuelve a
-`/lib/modules/7.3.0-15-generic/updates/dkms/xe.ko.zst`; el initramfs
-embebe la copia parcheada (`lsinitramfs` → `updates/dkms/xe.ko.zst`);
-`/sys/module/xe/version` → `lnlfix-1.0-forcewake-dpt` (módulo en
-ejecución = parcheado); kdump armado (`kexec_crash_loaded=1`).
+Estado **verificado tras el reinicio del 19-dic-2026 17:17**: DKMS
+`installed`; `/sys/module/xe/version` → `lnlfix-1.0-forcewake-tlb` (módulo
+en ejecución = los dos parches); boot limpio, sin errores de TLB; kdump
+armado. (El boot anterior, 12:34, ya tenía el force-wake GGTT activo pero
+**no** el parche TLB — marker entonces `lnlfix-1.0-forcewake-dpt`—, y por
+eso volvió a colgarse por TLB.)
 
 Para deshacer: `sudo dkms remove -m xe-lnlfix -v 1.0 --all && sudo
 update-initramfs -u` (dkms archiva el módulo stock y lo restaura).
@@ -202,24 +268,28 @@ BERT crudas + decodificadas) y journal del sistema
 
 ## Pendiente
 
-1. ~~Reiniciar y verificar el marker en `/sys/module/xe/version`~~ —
-   hecho el 19-dic-2026 12:34: el marker es
-   `lnlfix-1.0-forcewake-dpt`.
-2. Comprobar que desaparecen los reinicios silenciosos: el watchdog
-   `hang-watchdog/` captura y decodifica el BERT de cada boot; un
-   registro distinto al anterior indicaría un crash nuevo (misma firma =
-   el evento del 19-dic 05:41 re-serializado por el firmware).
+1. ~~Reiniciar y verificar el marker en `/sys/module/xe/version`~~ — hecho:
+   el 19-dic 12:34 con el force-wake GGTT (`lnlfix-1.0-forcewake-dpt`) y el
+   19-dic 17:17 con los dos parches (`lnlfix-1.0-forcewake-tlb`, activo).
+2. Comprobar que desaparecen **los tres** fallos: el watchdog
+   `hang-watchdog/` captura y decodifica el BERT de cada boot y marca los
+   fines abruptos. Un registro BERT nuevo indicaría un power-cycle GGTT/RC6;
+   un `TLB invalidation fence timeout` en el journal indicaría que el
+   parche TLB no basta.
 3. Con la ventana de 96 h completada sin cuelgues (cierre
    22-dic-2026 11:19), decidir si relajar la mitigación de C-states
    (re-habilitar C-states de uno en uno midiendo temperatura/consumo) —
-   el parche de xe ataca los reinicios, la mitigación de C-states
-   ataca los cuelgues; son independientes.
+   los parches de xe atacan los reinicios y los cuelgues por TLB; la
+   mitigación de C-states ataca los cuelgues en reposo; son independientes.
 
 ## Referencias
 
-- Solución upstream: <https://github.com/jcartu/x1-carbon-gen13-lunar-lake-reboot-fix>
-- Patchwork drm/xe: <https://patchwork.freedesktop.org/series/169514/>
-- Issue drm/xe#7513: <https://gitlab.freedesktop.org/drm/xe/kernel/-/issues/7513>
+- Solución upstream (GGTT/RC6): <https://github.com/jcartu/x1-carbon-gen13-lunar-lake-reboot-fix>
+- Patchwork drm/xe (GGTT force-wake): <https://patchwork.freedesktop.org/series/169514/>
+- Issue drm/xe#7513 (GGTT/RC6): <https://gitlab.freedesktop.org/drm/xe/kernel/-/issues/7513>
+- `Wa_22016122933` (TLB invalidation / coherencia CPU↔GuC del media GT):
+  parche v6 en `patches/lnl-tlb-fix-Wa_22016122933-v6.patch`; sin merge en
+  mainline a 7.3 (pedido en CachyOS issue #1036).
 - Kernel: `drivers/acpi/apei/bert.c` (registro BERT, límite 1024 B en log)
 - Skill Hermes `homelab-system-troubleshooting`, secciones "ARL + xe" y
   "Intel Arrow Lake iGPU: GPU HANGs con i915 → cambiar a xe".

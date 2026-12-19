@@ -1,0 +1,17 @@
+# Evidencia: hard hang 19-dic-2026 — TLB invalidation fence timeout (drm/xe, Wa_22016122933)
+# Boot afectado: daa891fe55e64329af68d20fa3dc2e77  (2026-12-19 12:34:15 -> 13:46:46 CET)
+# Fuente: journalctl -b -2 (boot archivado en el sistema)
+
+2026-12-19T12:45:51+01:00 Khazad-dum kernel: xe 0000:00:02.0: [drm] *ERROR* TLB invalidation fence timeout, seqno=14068 recv=14067
+
+# El journal termina abruptamente a las 13:46:46 (ultimas lineas): sin
+# marcadores de shutdown, sin oops, sin panic. El boot siguiente NO dejo
+# registro BERT (a diferencia del power-cycle silencioso GGTT/RC6, que si)
+# => hard hang de plataforma/GPU, coherente con el stall de invalidacion TLB.
+
+2026-12-19T13:46:42+01:00 Khazad-dum zotero-mcp[3610]: INFO:     127.0.0.1:49802 - "POST /messages/?session_id=5daa330b08f345d88106d24cd1face1e HTTP/1.1" 202 Accepted
+2026-12-19T13:46:43+01:00 Khazad-dum dockerd[2951]: time="2026-12-19T13:46:43.051292895+01:00" level=error msg="[resolver] failed to query external DNS server" client-addr="udp:127.0.0.1:55865" dns-server="udp:127.0.0.53:53" error="read udp 127.0.0.1:55865->127.0.0.53:53: i/o timeout" question=";moodle.neuropedialab.org.\tIN\t AAAA"
+2026-12-19T13:46:43+01:00 Khazad-dum dockerd[2951]: time="2026-12-19T13:46:43.051289448+01:00" level=error msg="[resolver] failed to query external DNS server" client-addr="udp:127.0.0.1:49731" dns-server="udp:127.0.0.53:53" error="read udp 127.0.0.1:49731->127.0.0.53:53: i/o timeout" question=";moodle.neuropedialab.org.\tIN\t A"
+2026-12-19T13:46:44+01:00 Khazad-dum bash[1057965]: ssh: connect to host 192.168.0.102 port 22: Connection refused
+2026-12-19T13:46:45+01:00 Khazad-dum dockerd[2951]: time="2026-12-19T13:46:45.801102321+01:00" level=error msg="[resolver] failed to query external DNS server" client-addr="udp:127.0.0.1:43321" dns-server="udp:127.0.0.53:53" error="read udp 127.0.0.1:43321->127.0.0.53:53: i/o timeout" question=";moodle.neuropedialab.org.\tIN\t A"
+2026-12-19T13:46:46+01:00 Khazad-dum bash[1057964]: ssh: connect to host 192.168.0.221 port 22: No route to host

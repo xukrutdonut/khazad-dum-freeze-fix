@@ -216,5 +216,5 @@ module_exit(xe_exit);
 MODULE_AUTHOR("Intel Corporation");
 
 MODULE_DESCRIPTION(DRIVER_DESC);
-MODULE_VERSION("lnlfix-1.0-forcewake-dpt");
+MODULE_VERSION("lnlfix-1.0-forcewake-tlb");
 MODULE_LICENSE("GPL and additional rights");

@@ -23,7 +23,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PKG_SRC="$SCRIPT_DIR/xe-lnlfix-1.0"
 PKG="xe-lnlfix"
 PKGVER="1.0"
-MARKER="lnlfix-1.0-forcewake-dpt"
+MARKER="lnlfix-1.0-forcewake-tlb"
 KVER="$(uname -r)"
 DKMS_DIR="/lib/modules/${KVER}/updates/dkms"
 
